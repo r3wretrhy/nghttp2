@@ -1142,6 +1142,44 @@ int nghttp2_session_add_item(nghttp2_session *session,
   }
 }
 
+/*
+ * ob_syn is not popped while the number of outgoing streams reaches
+ * SETTINGS_MAX_CONCURRENT_STREAMS.  A HEADERS frame that can no longer
+ * open a stream does not consume a slot.  Move it to ob_reg so the next
+ * send fails it and on_frame_not_send_callback runs.
+ */
+static void session_ob_syn_move_to_reg(nghttp2_session *session,
+                                       nghttp2_outbound_item *prev,
+                                       nghttp2_outbound_item *item) {
+  nghttp2_outbound_queue_remove(&session->ob_syn, prev, item);
+  nghttp2_outbound_queue_push(&session->ob_reg, item);
+}
+
+static void session_ob_syn_move_stream_to_reg(nghttp2_session *session,
+                                              int32_t stream_id) {
+  nghttp2_outbound_item *prev, *item, *next;
+
+  for (prev = NULL, item = session->ob_syn.head; item; item = next) {
+    next = item->qnext;
+
+    if (item->frame.hd.stream_id != stream_id) {
+      prev = item;
+      continue;
+    }
+
+    session_ob_syn_move_to_reg(session, prev, item);
+    return;
+  }
+}
+
+static void session_ob_syn_move_all_to_reg(nghttp2_session *session) {
+  nghttp2_outbound_item *item;
+
+  while ((item = session->ob_syn.head)) {
+    session_ob_syn_move_to_reg(session, NULL, item);
+  }
+}
+
 int nghttp2_session_add_rst_stream(nghttp2_session *session, int32_t stream_id,
                                    uint32_t error_code) {
   return nghttp2_session_add_rst_stream_continue(
@@ -1212,8 +1250,7 @@ int nghttp2_session_add_rst_stream_continue(nghttp2_session *session,
            ob_reg so that it is disposed of (and on_stream_close
            callback is called) on the next send without waiting for a
            stream slot. */
-        nghttp2_outbound_queue_remove(&session->ob_syn, prev, item);
-        nghttp2_outbound_queue_push(&session->ob_reg, item);
+        session_ob_syn_move_to_reg(session, prev, item);
 
         return 0;
       }
@@ -1382,6 +1419,14 @@ int nghttp2_session_close_stream(nghttp2_session *session, int32_t stream_id,
 
   /* Closes both directions just in case they are not closed yet */
   stream->flags |= NGHTTP2_STREAM_FLAG_CLOSED;
+
+  /* Push response HEADERS sits in ob_syn and is not stream->item.
+     Once this stream is gone that HEADERS can never be sent, but
+     ob_syn stays blocked while the concurrent stream limit is
+     exhausted. */
+  if (session->ob_syn.head) {
+    session_ob_syn_move_stream_to_reg(session, stream_id);
+  }
 
   nghttp2_session_destroy_stream(session, stream);
 
@@ -4947,8 +4992,17 @@ int nghttp2_session_on_goaway_received(nghttp2_session *session,
     return rv;
   }
 
-  return session_close_stream_on_goaway(session, frame->goaway.last_stream_id,
-                                        0);
+  rv = session_close_stream_on_goaway(session, frame->goaway.last_stream_id, 0);
+  if (rv != 0) {
+    return rv;
+  }
+
+  /* Request and push-response HEADERS still queued here open a new
+     stream, which a received GOAWAY does not allow.  If the peer's
+     concurrent stream limit is already 0 they would never be popped. */
+  session_ob_syn_move_all_to_reg(session);
+
+  return 0;
 }
 
 static int session_process_goaway_frame(nghttp2_session *session) {
