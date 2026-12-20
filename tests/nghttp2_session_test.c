@@ -148,6 +148,7 @@ static const MunitTest tests[] = {
   munit_void_test(test_nghttp2_session_delete_data_item),
   munit_void_test(test_nghttp2_session_cancel_reserved_remote),
   munit_void_test(test_nghttp2_session_reset_pending_headers),
+  munit_void_test(test_nghttp2_session_ob_syn_deferred),
   munit_void_test(test_nghttp2_session_send_data_callback),
   munit_void_test(test_nghttp2_session_on_begin_headers_temporal_failure),
   munit_void_test(test_nghttp2_session_defer_then_close),
@@ -10728,6 +10729,136 @@ void test_nghttp2_session_reset_pending_headers(void) {
   assert_null(nghttp2_session_get_stream(session, stream_id));
   assert_size(1, ==, nghttp2_session_get_outbound_queue_size(session));
   assert_int32(1, ==, session->ob_syn.head->frame.hd.stream_id);
+  assert_false(nghttp2_session_want_write(session));
+
+  nghttp2_session_del(session);
+}
+
+void test_nghttp2_session_ob_syn_deferred(void) {
+  nghttp2_session *session;
+  static const nghttp2_session_callbacks callbacks = {
+    .send_callback2 = null_send_callback,
+    .on_frame_not_send_callback = on_frame_not_send_callback,
+    .on_stream_close_callback = on_stream_close_callback,
+  };
+  my_user_data ud;
+  nghttp2_frame frame;
+  nghttp2_mem *mem;
+
+  mem = nghttp2_mem_default();
+
+  /* Push response HEADERS is stuck in ob_syn while the remote
+     concurrent stream limit is 0.  RST_STREAM still has to fail that
+     HEADERS.  It does not open a stream, so it must not wait for a
+     free slot. */
+  ud = (my_user_data){0};
+  nghttp2_session_server_new(&session, &callbacks, &ud);
+  session->remote_settings.max_concurrent_streams = 0;
+
+  open_sent_stream2(session, 2, NGHTTP2_STREAM_RESERVED);
+  open_sent_stream2(session, 4, NGHTTP2_STREAM_RESERVED);
+
+  assert_int(0, ==,
+             nghttp2_submit_response2(session, 2, resnv, ARRLEN(resnv), NULL));
+  assert_int(0, ==,
+             nghttp2_submit_response2(session, 4, resnv, ARRLEN(resnv), NULL));
+  assert_size(2, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+  assert_false(nghttp2_session_want_write(session));
+
+  nghttp2_frame_rst_stream_init(&frame.rst_stream, 4, NGHTTP2_CANCEL);
+
+  assert_int(0, ==, nghttp2_session_on_rst_stream_received(session, &frame));
+  nghttp2_frame_rst_stream_free(&frame.rst_stream);
+
+  assert_null(nghttp2_session_get_stream(session, 4));
+  assert_not_null(nghttp2_session_get_stream(session, 2));
+  assert_true(nghttp2_session_want_write(session));
+
+  ud.frame_send_cb_called = 0;
+  ud.frame_not_send_cb_called = 0;
+  ud.not_sent_error = 0;
+
+  assert_int(0, ==, nghttp2_session_send(session));
+
+  assert_int(0, ==, ud.frame_send_cb_called);
+  assert_int(1, ==, ud.frame_not_send_cb_called);
+  assert_uint8(NGHTTP2_HEADERS, ==, ud.not_sent_frame_type);
+  assert_int(NGHTTP2_ERR_STREAM_CLOSED, ==, ud.not_sent_error);
+  assert_size(1, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+  assert_int32(2, ==, session->ob_syn.head->frame.hd.stream_id);
+  assert_size(0, ==, nghttp2_outbound_queue_size(&session->ob_reg));
+  assert_false(nghttp2_session_want_write(session));
+
+  nghttp2_session_del(session);
+
+  /* Same for a single push response: after RST_STREAM the queue must
+     drain and the session must not stay writable. */
+  ud = (my_user_data){0};
+  nghttp2_session_server_new(&session, &callbacks, &ud);
+  session->remote_settings.max_concurrent_streams = 0;
+
+  open_sent_stream2(session, 2, NGHTTP2_STREAM_RESERVED);
+  assert_int(0, ==,
+             nghttp2_submit_response2(session, 2, resnv, ARRLEN(resnv), NULL));
+
+  nghttp2_frame_rst_stream_init(&frame.rst_stream, 2, NGHTTP2_CANCEL);
+  assert_int(0, ==, nghttp2_session_on_rst_stream_received(session, &frame));
+  nghttp2_frame_rst_stream_free(&frame.rst_stream);
+
+  assert_true(nghttp2_session_want_write(session));
+  assert_int(0, ==, nghttp2_session_send(session));
+  assert_int(1, ==, ud.frame_not_send_cb_called);
+  assert_int(NGHTTP2_ERR_STREAM_CLOSED, ==, ud.not_sent_error);
+  assert_size(0, ==, nghttp2_session_get_outbound_queue_size(session));
+  assert_false(nghttp2_session_want_write(session));
+  assert_null(nghttp2_session_get_stream(session, 2));
+
+  nghttp2_session_del(session);
+
+  /* A client request queued in ob_syn cannot start after GOAWAY.
+     With the concurrent limit already at 0 it used to sit there until
+     session deletion, and on_frame_not_send_callback never ran. */
+  ud = (my_user_data){0};
+  nghttp2_session_client_new(&session, &callbacks, &ud);
+
+  assert_int32(
+    1, ==, nghttp2_submit_request2(session, NULL, reqnv, ARRLEN(reqnv), NULL,
+                                   NULL));
+
+  assert_int(0, ==, nghttp2_session_send(session));
+  assert_not_null(nghttp2_session_get_stream(session, 1));
+
+  session->remote_settings.max_concurrent_streams = 0;
+
+  assert_int32(
+    3, ==, nghttp2_submit_request2(session, NULL, reqnv, ARRLEN(reqnv), NULL,
+                                   NULL));
+  assert_size(1, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+  assert_false(nghttp2_session_want_write(session));
+
+  nghttp2_frame_goaway_init(&frame.goaway, 1, NGHTTP2_NO_ERROR, NULL, 0);
+
+  ud.frame_not_send_cb_called = 0;
+  ud.stream_close_cb_called = 0;
+  ud.not_sent_error = 0;
+
+  assert_int(0, ==, nghttp2_session_on_goaway_received(session, &frame));
+  nghttp2_frame_goaway_free(&frame.goaway, mem);
+
+  assert_not_null(nghttp2_session_get_stream(session, 1));
+  assert_true(nghttp2_session_want_write(session));
+
+  assert_int(0, ==, nghttp2_session_send(session));
+
+  assert_int(1, ==, ud.frame_not_send_cb_called);
+  assert_uint8(NGHTTP2_HEADERS, ==, ud.not_sent_frame_type);
+  assert_int(NGHTTP2_ERR_START_STREAM_NOT_ALLOWED, ==, ud.not_sent_error);
+  assert_int(1, ==, ud.stream_close_cb_called);
+  assert_uint32(NGHTTP2_REFUSED_STREAM, ==, ud.stream_close_error_code);
+  assert_null(nghttp2_session_get_stream(session, 3));
+  assert_not_null(nghttp2_session_get_stream(session, 1));
+  assert_size(0, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+  assert_size(0, ==, nghttp2_outbound_queue_size(&session->ob_reg));
   assert_false(nghttp2_session_want_write(session));
 
   nghttp2_session_del(session);
